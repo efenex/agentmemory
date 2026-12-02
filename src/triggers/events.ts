@@ -40,6 +40,11 @@ function consolidationDue(kv: StateKV): Promise<boolean> {
   return result;
 }
 
+// The event::* functions used to be bound to durable:subscriber topics
+// (agentmemory.session.*, agentmemory.observation). Nothing publishes to
+// those topics, and iii 0.25 has no in-engine queue worker to provide the
+// durable:subscriber trigger type, so only the functions remain; callers
+// (evict, api) invoke them directly.
 export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction(
     "event::session::started",
@@ -78,20 +83,10 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
       return { session, context: contextResult.context };
     },
   );
-  sdk.registerTrigger({
-    type: "durable:subscriber",
-    function_id: "event::session::started",
-    config: { topic: "agentmemory.session.started" },
-  });
 
   sdk.registerFunction("event::observation", async (data: HookPayload) =>
     sdk.trigger({ function_id: "mem::observe", payload: data }),
   );
-  sdk.registerTrigger({
-    type: "durable:subscriber",
-    function_id: "event::observation",
-    config: { topic: "agentmemory.observation" },
-  });
 
   sdk.registerFunction("event::session::stopped", async (data: { sessionId: string; skipConsolidation?: boolean }) => {
     const summary = await sdk.trigger({ function_id: "mem::summarize", payload: data });
@@ -146,11 +141,6 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
     }
     return summary;
   });
-  sdk.registerTrigger({
-    type: "durable:subscriber",
-    function_id: "event::session::stopped",
-    config: { topic: "agentmemory.session.stopped" },
-  });
 
   sdk.registerFunction(
     "event::session::ended",
@@ -162,11 +152,6 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
       return { success: true };
     },
   );
-  sdk.registerTrigger({
-    type: "durable:subscriber",
-    function_id: "event::session::ended",
-    config: { topic: "agentmemory.session.ended" },
-  });
 
   // React to observation count changes and emit a lightweight live event for dashboards/viewer.
   sdk.registerFunction(
