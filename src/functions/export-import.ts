@@ -191,7 +191,7 @@ export function registerExportImportFunction(sdk: IIIClient, kv: StateKV): void 
         "narrow the range with ?maxSessions / ?offset, or export fewer collections; the non-session collections (memories, graph, semantic, actions, lessons, ...) are not yet paginated",
       );
       if (oversized) {
-        logger.warn("Export exceeds transport frame limit", {
+        logger.warn("Export exceeds transport message limit", {
           bytes: oversized.bytes,
         });
         return oversized;

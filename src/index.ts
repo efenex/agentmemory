@@ -1,4 +1,5 @@
 import { registerWorker, TriggerAction } from "iii-sdk";
+import { withRegistrationDefaults } from "./runtime/registration.js";
 import {
   hydrateProcessEnvFromFile,
   loadConfig,
@@ -122,6 +123,9 @@ function workerPidfilePath(): string {
   return runtimeMetadataPath("worker.pid");
 }
 function writeWorkerPidfile(): void {
+  // Under Worker Compose (the Docker image) the compose daemon owns the
+  // worker process; its supervised PID is authoritative.
+  if (process.env["III_COMPOSE_FILE"]) return;
   try {
     const p = workerPidfilePath();
     mkdirSync(dirname(p), { recursive: true });
@@ -205,7 +209,10 @@ async function main() {
   );
   bootLog(`Streams: ws://localhost:${config.streamsPort}`);
 
-  const sdk = registerWorker(config.engineUrl, {
+  // withRegistrationDefaults: AGENTMEMORY_LOCAL_DISPATCH=false turns off
+  // iii 0.25's in-process dispatch of the worker's calls to its own
+  // functions (default on), sending them through the engine again.
+  const sdk = withRegistrationDefaults(registerWorker(config.engineUrl, {
     workerName: "agentmemory",
     invocationTimeoutMs: 180000,
     otel: {
@@ -225,7 +232,7 @@ async function main() {
       language: "node",
       framework: "iii-sdk",
     },
-  });
+  }));
 
   writeWorkerPidfile();
 
