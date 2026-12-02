@@ -169,6 +169,7 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
 
       await sdk.trigger({
         function_id: "stream::send",
+        namespace: STREAM.engineNamespace,
         payload: {
           stream_name: STREAM.name,
           group_id: STREAM.viewerGroup,

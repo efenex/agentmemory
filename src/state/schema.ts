@@ -84,6 +84,11 @@ export const STREAM = {
   name: "mem-live",
   group: (sessionId: string) => sessionId,
   viewerGroup: "viewer",
+  // stream::* is the iii 0.25 engine's built-in iii-stream, registered in
+  // the engine's `default` namespace. Under Worker Compose this worker runs
+  // in the project namespace (III_NAMESPACE=agentmemory), where an
+  // unqualified stream::set is function_not_found; name `default` explicitly.
+  engineNamespace: "default",
 } as const;
 
 export function generateId(prefix: string): string {

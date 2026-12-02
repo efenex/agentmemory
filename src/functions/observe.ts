@@ -238,6 +238,7 @@ export function registerObserveFunction(
 
         await sdk.trigger({
           function_id: "stream::set",
+          namespace: STREAM.engineNamespace,
           payload: {
           stream_name: STREAM.name,
           group_id: STREAM.group(payload.sessionId),
@@ -248,6 +249,7 @@ export function registerObserveFunction(
 
         await sdk.trigger({
           function_id: "stream::send",
+          namespace: STREAM.engineNamespace,
           payload: {
             stream_name: STREAM.name,
             group_id: STREAM.viewerGroup,
@@ -343,6 +345,7 @@ export function registerObserveFunction(
           );
           await sdk.trigger({
             function_id: "stream::set",
+            namespace: STREAM.engineNamespace,
             payload: {
               stream_name: STREAM.name,
               group_id: STREAM.group(payload.sessionId),
@@ -352,6 +355,7 @@ export function registerObserveFunction(
           });
           await sdk.trigger({
             function_id: "stream::set",
+            namespace: STREAM.engineNamespace,
             payload: {
               stream_name: STREAM.name,
               group_id: STREAM.viewerGroup,

@@ -196,6 +196,7 @@ export function registerCompressFunction(
         const streamResults = await Promise.allSettled([
           sdk.trigger({
             function_id: "stream::set",
+            namespace: STREAM.engineNamespace,
             payload: {
               stream_name: STREAM.name,
               group_id: STREAM.group(data.sessionId),
@@ -205,6 +206,7 @@ export function registerCompressFunction(
           }),
           sdk.trigger({
             function_id: "stream::send",
+            namespace: STREAM.engineNamespace,
             payload: {
               stream_name: STREAM.name,
               group_id: STREAM.viewerGroup,
