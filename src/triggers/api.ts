@@ -21,6 +21,8 @@ import { renderViewerDocument } from "../viewer/document.js";
 import { getBoundViewerPort, getViewerSkipped } from "../viewer/server.js";
 import { MAX_FILES_UPPER_BOUND } from "../functions/replay.js";
 import { logger } from "../logger.js";
+import { getBootPhase } from "../runtime/boot-state.js";
+import { getIndexIntegrity } from "../state/index-integrity.js";
 import {
   isGraphExtractionEnabled,
   isConsolidationEnabled,
@@ -185,11 +187,30 @@ export function registerApiTriggers(
     streamsPort: bootStreamsPort,
   });
 
+  // 503 until main() has finished loading the index (boot-state.ts). After
+  // that 200, with status "degraded" while index saves are blocked because
+  // the in-memory index is incomplete (index-integrity.ts).
   sdk.registerFunction("api::liveness",
-    async (): Promise<Response> => ({
-      status_code: 200,
-      body: { status: "ok", ...instanceInfo() },
-    }),
+    async (): Promise<Response> => {
+      const phase = getBootPhase();
+      if (phase !== "ready") {
+        return {
+          status_code: 503,
+          body: { status: "starting", phase, service: "agentmemory" },
+        };
+      }
+      // livez is unauthenticated: the reasons (error text) go to the log,
+      // only their count is shown here.
+      const index = getIndexIntegrity();
+      return {
+        status_code: 200,
+        body: {
+          status: index.persist === "ok" ? "ok" : "degraded",
+          index: { persist: index.persist, blockedReasons: index.reasons.length },
+          ...instanceInfo(),
+        },
+      };
+    },
   );
   sdk.registerTrigger({
     type: "http",

@@ -23,6 +23,12 @@ import {
 } from "./providers/index.js";
 import { StateKV } from "./state/kv.js";
 import {
+  assertStateReady,
+  resolveStateReadyTimeoutMs,
+  waitForStateReady,
+} from "./state/state-readiness.js";
+import { setBootPhase } from "./runtime/boot-state.js";
+import {
   describeError,
   getIndexIntegrity,
   recordIndexLoadFailure,
@@ -240,8 +246,31 @@ async function main() {
   }));
 
   writeWorkerPidfile();
+  setBootPhase("waiting-for-state");
 
   const kv = new StateKV(sdk);
+  // Nothing below may touch state::* before the state worker has registered
+  // its functions: under Worker Compose it is reported ready before it has
+  // loaded the store, and every boot read in between failed with
+  // function_not_found (index load, embedding shards), leaving an empty
+  // index. A timeout or a non-retryable probe error is fatal: main() exits
+  // and the supervisor restarts the worker, instead of booting "Ready" with
+  // nothing loaded.
+  const stateReadyTimeoutMs = resolveStateReadyTimeoutMs();
+  const stateReadiness = await waitForStateReady(sdk, {
+    timeoutMs: stateReadyTimeoutMs,
+    onWaiting: (error) =>
+      console.warn(
+        `[agentmemory] Waiting up to ${Math.round(stateReadyTimeoutMs / 1000)}s for the state worker to register state::get and state::list (${error})`,
+      ),
+  });
+  assertStateReady(stateReadiness);
+  if (stateReadiness.attempts > 1) {
+    bootLog(
+      `State worker ready after ${stateReadiness.waitedMs}ms (${stateReadiness.attempts} attempts)`,
+    );
+  }
+  setBootPhase("loading-index");
   const secret = getEnvVar("AGENTMEMORY_SECRET");
   const metricsStore = new MetricsStore(kv);
   const dedupMap = new DedupMap();
@@ -606,6 +635,11 @@ async function main() {
       );
     }
   }
+
+  // Index load (and the legacy backfill) is done: livez may report healthy.
+  // A failed load still gets here, but with index saves blocked and livez
+  // reporting status "degraded" with the reasons.
+  setBootPhase("ready");
 
   // Ready / Endpoints lines are emitted via `bootLog` so they're
   // buffered in quiet mode and printed verbatim under --verbose. The
