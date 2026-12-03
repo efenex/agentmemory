@@ -22,6 +22,11 @@ import {
   createImageEmbeddingProvider,
 } from "./providers/index.js";
 import { StateKV } from "./state/kv.js";
+import {
+  describeError,
+  getIndexIntegrity,
+  recordIndexLoadFailure,
+} from "./state/index-integrity.js";
 import { KV } from "./state/schema.js";
 import { VectorIndex } from "./state/vector-index.js";
 import { HybridSearch } from "./state/hybrid-search.js";
@@ -436,7 +441,10 @@ async function main() {
   setIndexPersistence(indexPersistence);
 
   const loaded = await indexPersistence.load().catch((err) => {
-    console.warn(`[agentmemory] Failed to load persisted index:`, err);
+    // A throw here (not a failed read, which load() records itself) still
+    // means the persisted index was not read: keep it untouched.
+    recordIndexLoadFailure([`load threw: ${describeError(err)}`]);
+    console.error(`[agentmemory] Failed to load persisted index; index saves are disabled until restart:`, err);
     return null;
   });
   if (loaded?.bm25 && loaded.bm25.size > 0) {
@@ -525,6 +533,8 @@ async function main() {
     needsRebuild,
     loadedBm25: loaded?.bm25 ? `SearchIndex(size=${loaded.bm25.size})` : "null",
     loadedVectorSize: loaded?.vector?.size ?? null,
+    loadErrors: loaded ? loaded.errors.length : "load threw",
+    indexPersist: getIndexIntegrity().persist,
   });
 
   if (needsRebuild) {
