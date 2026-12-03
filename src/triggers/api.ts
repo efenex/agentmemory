@@ -9,6 +9,12 @@ import type { MetricsStore } from "../eval/metrics-store.js";
 import type { ResilientProvider } from "../providers/resilient.js";
 import { VERSION } from "../version.js";
 import { timingSafeCompare } from "../auth.js";
+import {
+  withSpan,
+  extractParentContext,
+  runWithParentContext,
+} from "../telemetry/tracer.js";
+import { runWithContext } from "../telemetry/context.js";
 import { isSlotsEnabled, isReflectEnabled } from "../functions/slots.js";
 import { renderViewerDocument } from "../viewer/document.js";
 import { getBoundViewerPort, getViewerSkipped } from "../viewer/server.js";
@@ -322,8 +328,26 @@ export function registerApiTriggers(
         timestamp,
         data: body.data,
       };
-      const result = await sdk.trigger({ function_id: "mem::observe", payload });
-      return { status_code: 201, body: result };
+      // Hooks send a W3C traceparent so the daemon-side span tree
+      // hangs under the hook's trace ID. The hook process itself emits
+      // no span (see src/hooks/_traceparent.ts), so Tempo will render
+      // a "missing root" but groups all the work under one trace ID.
+      const parentCtx = extractParentContext(req.headers);
+      return runWithContext(
+        { sessionId, project },
+        () => runWithParentContext(parentCtx, () => withSpan(
+          "api::observe",
+          {
+            "agentmemory.hook_type": hookType,
+            "agentmemory.session_id": sessionId,
+            "agentmemory.project": project,
+          },
+          async () => {
+            const result = await sdk.trigger({ function_id: "mem::observe", payload });
+            return { status_code: 201, body: result };
+          },
+        )),
+      );
     },
   );
   sdk.registerTrigger({
@@ -865,25 +889,61 @@ export function registerApiTriggers(
       const filtered = filterAgentId
         ? sessions.filter((s) => s.agentId === filterAgentId)
         : sessions;
-      // Bounded fan-out: each kv.get is a full engine invocation, so
-      // Promise.all over hundreds of sessions saturates the invocation
-      // pool. Batch in chunks of 10 (parallel within a chunk, sequential
-      // across chunks); the summaries array stays index-aligned with
-      // `filtered`.
-      const summaries: Array<SessionSummary | null> = [];
-      for (let batch = 0; batch < filtered.length; batch += 10) {
-        const chunk = filtered.slice(batch, batch + 10);
-        const results = await Promise.all(
-          chunk.map((s) =>
-            kv.get<SessionSummary>(KV.summaries, s.id).catch(() => null),
-          ),
-        );
-        summaries.push(...results);
+      const rawLimit = parseOptionalInt(req.query_params?.["limit"]);
+      const rawOffset = parseOptionalInt(req.query_params?.["offset"]);
+      const paginated = rawLimit !== undefined || rawOffset !== undefined;
+
+      if (!paginated) {
+        // One scope list instead of one kv.get per session: each get is a
+        // full engine invocation (~40 ms per batch of 10 on a 3k-session store).
+        const summaryById = new Map<string, SessionSummary>();
+        const allSummaries = await kv
+          .list<SessionSummary>(KV.summaries)
+          .catch(() => [] as SessionSummary[]);
+        for (const summary of allSummaries) {
+          if (summary?.sessionId) summaryById.set(summary.sessionId, summary);
+        }
+        const withSummary = filtered.map((s) => {
+          const summary = s.id ? summaryById.get(s.id) : undefined;
+          return summary ? { ...s, summary } : s;
+        });
+        return { status_code: 200, body: { sessions: withSummary } };
       }
-      const withSummary = filtered.map((s, i) =>
-        summaries[i] ? { ...s, summary: summaries[i] } : s,
+
+      const keyed = filtered.filter((s) => typeof s.id === "string" && s.id);
+      keyed.sort((a, b) =>
+        (b.startedAt || "").localeCompare(a.startedAt || ""),
       );
-      return { status_code: 200, body: { sessions: withSummary } };
+      const offset = Math.max(0, rawOffset ?? 0);
+      const limit =
+        rawLimit === undefined
+          ? undefined
+          : Math.max(1, Math.min(5000, rawLimit));
+      const page = keyed.slice(
+        offset,
+        limit === undefined ? undefined : offset + limit,
+      );
+      // Summaries are fetched for the page only, in chunks of 10 (parallel
+      // within a chunk, sequential across chunks) to keep the engine's
+      // invocation pool bounded.
+      const pageSummaries: Array<SessionSummary | null> = [];
+      for (let batch = 0; batch < page.length; batch += 10) {
+        const results = await Promise.all(
+          page
+            .slice(batch, batch + 10)
+            .map((s) =>
+              kv.get<SessionSummary>(KV.summaries, s.id).catch(() => null),
+            ),
+        );
+        pageSummaries.push(...results);
+      }
+      const withSummary = page.map((s, i) =>
+        pageSummaries[i] ? { ...s, summary: pageSummaries[i] } : s,
+      );
+      return {
+        status_code: 200,
+        body: { sessions: withSummary, total: keyed.length, offset },
+      };
     },
   );
   sdk.registerTrigger({
@@ -1230,6 +1290,89 @@ export function registerApiTriggers(
     config: { api_path: "/agentmemory/smart-search", http_method: "POST" },
   });
 
+  sdk.registerFunction("api::lineage",
+    async (
+      req: ApiRequest<{
+        query?: string;
+        limit?: number;
+        since?: string;
+        until?: string;
+        channels?: string[];
+        includeAdjacentTurns?: boolean;
+        includeGraph?: boolean;
+        order?: string;
+      }>,
+    ): Promise<Response> => {
+      const authErr = checkAuth(req, secret);
+      if (authErr) return authErr;
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (typeof body.query !== "string" || !body.query.trim()) {
+        return { status_code: 400, body: { error: "query is required" } };
+      }
+      if (
+        body.limit !== undefined &&
+        (!Number.isInteger(body.limit) || (body.limit as number) < 1)
+      ) {
+        return { status_code: 400, body: { error: "limit must be a positive integer" } };
+      }
+      if (
+        body.channels !== undefined &&
+        (!Array.isArray(body.channels) ||
+          !body.channels.every((c) => typeof c === "string"))
+      ) {
+        return {
+          status_code: 400,
+          body: { error: "channels must be an array of strings" },
+        };
+      }
+      if (
+        body.order !== undefined &&
+        (typeof body.order !== "string" ||
+          !["asc", "desc"].includes(body.order.trim().toLowerCase()))
+      ) {
+        return {
+          status_code: 400,
+          body: { error: "order must be 'asc' or 'desc'" },
+        };
+      }
+      // Whitelisted payload: only forward validated fields, never raw
+      // req.body — caller-controlled keys could otherwise trip
+      // unintended branches in the downstream function. CodeRabbit
+      // caught this on #570.
+      const payload: Record<string, unknown> = { query: body.query };
+      if (body.limit !== undefined) payload.limit = body.limit;
+      if (typeof body.since === "string") payload.since = body.since;
+      if (typeof body.until === "string") payload.until = body.until;
+      if (Array.isArray(body.channels)) payload.channels = body.channels;
+      if (typeof body.includeAdjacentTurns === "boolean")
+        payload.includeAdjacentTurns = body.includeAdjacentTurns;
+      if (typeof body.includeGraph === "boolean")
+        payload.includeGraph = body.includeGraph;
+      if (typeof body.order === "string")
+        payload.order = (body.order as string).trim().toLowerCase();
+      const result = await sdk.trigger({
+        function_id: "mem::lineage",
+        payload,
+      });
+      // mem::lineage returns { error } on validation problems we
+      // didn't catch upstream (e.g. empty trimmed query). Surface as 400.
+      if (
+        result &&
+        typeof result === "object" &&
+        "error" in (result as Record<string, unknown>) &&
+        !("timeline" in (result as Record<string, unknown>))
+      ) {
+        return { status_code: 400, body: result };
+      }
+      return { status_code: 200, body: result };
+    },
+  );
+  sdk.registerTrigger({
+    type: "http",
+    function_id: "api::lineage",
+    config: { api_path: "/agentmemory/lineage", http_method: "POST" },
+  });
+
   // #771: read-back endpoint for the followup-rate diagnostic. Returns
   // a directional signal — overcounts on legitimate query refinement —
   // so help text + the CLI status line carry the same caveat.
@@ -1262,7 +1405,7 @@ export function registerApiTriggers(
     },
   });
 
-  sdk.registerFunction("api::timeline", 
+  sdk.registerFunction("api::timeline",
     async (
       req: ApiRequest<{
         anchor: string;
@@ -2360,10 +2503,12 @@ export function registerApiTriggers(
     async (req: ApiRequest): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
+      const limitParam = req.query_params?.["limit"];
       const result = await sdk.trigger({ function_id: "mem::action-list", payload: {
         status: req.query_params?.["status"],
         project: req.query_params?.["project"],
         parentId: req.query_params?.["parentId"],
+        limit: limitParam ? parseInt(limitParam as string, 10) : undefined,
       } });
       return { status_code: 200, body: result };
     },

@@ -74,6 +74,39 @@ export class SearchIndex {
     this.sortedTerms = null;
   }
 
+  /**
+   * Drop postings and per-doc term counts whose id has no entry, then
+   * recompute totalDocLength from the entries. A chunked persist/load can
+   * leave such orphans (entries/inverted/docTerms are saved as separate
+   * streams while the index keeps mutating, or a chunk read fails and is
+   * skipped); search() used to throw "reading 'termCount'" on them.
+   * Returns how many orphan postings + docTerms rows were removed.
+   */
+  reconcile(): { orphanPostings: number; orphanDocTerms: number } {
+    let orphanPostings = 0;
+    let orphanDocTerms = 0;
+    for (const [term, ids] of this.invertedIndex) {
+      for (const id of ids) {
+        if (!this.entries.has(id)) {
+          ids.delete(id);
+          orphanPostings++;
+        }
+      }
+      if (ids.size === 0) this.invertedIndex.delete(term);
+    }
+    for (const id of this.docTermCounts.keys()) {
+      if (!this.entries.has(id)) {
+        this.docTermCounts.delete(id);
+        orphanDocTerms++;
+      }
+    }
+    let total = 0;
+    for (const e of this.entries.values()) total += e.termCount;
+    this.totalDocLength = total;
+    if (orphanPostings > 0 || orphanDocTerms > 0) this.sortedTerms = null;
+    return { orphanPostings, orphanDocTerms };
+  }
+
   search(
     query: string,
     limit = 20,
@@ -110,7 +143,9 @@ export class SearchIndex {
         const idf = Math.log((N - df + 0.5) / (df + 0.5) + 1);
 
         for (const obsId of matchingDocs) {
-          const entry = this.entries.get(obsId)!;
+          const entry = this.entries.get(obsId);
+          // Orphan posting (id indexed but no entry): skip, never throw.
+          if (!entry) continue;
           const docTerms = this.docTermCounts.get(obsId);
           const tf = docTerms?.get(term) || 0;
           const docLen = entry.termCount;
@@ -130,12 +165,14 @@ export class SearchIndex {
         if (!indexTerm.startsWith(term)) break;
         if (indexTerm === term) continue;
 
-        const obsIds = this.invertedIndex.get(indexTerm)!;
+        const obsIds = this.invertedIndex.get(indexTerm);
+        if (!obsIds) continue;
         const prefixDf = obsIds.size;
         const prefixIdf =
           Math.log((N - prefixDf + 0.5) / (prefixDf + 0.5) + 1) * 0.5;
         for (const obsId of obsIds) {
-          const entry = this.entries.get(obsId)!;
+          const entry = this.entries.get(obsId);
+          if (!entry) continue;
           const docTerms = this.docTermCounts.get(obsId);
           const tf = docTerms?.get(indexTerm) || 0;
           const docLen = entry.termCount;
@@ -151,16 +188,21 @@ export class SearchIndex {
     }
 
     return Array.from(scores.entries())
-      .map(([obsId, score]) => {
-        const entry = this.entries.get(obsId)!;
-        return { obsId, sessionId: entry.sessionId, score };
-      })
+      .map(([obsId, score]) => ({
+        obsId,
+        sessionId: this.entries.get(obsId)!.sessionId,
+        score,
+      }))
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
   }
 
   get size(): number {
     return this.entries.size;
+  }
+
+  ids(): string[] {
+    return Array.from(this.entries.keys());
   }
 
   clear(): void {
@@ -229,6 +271,143 @@ export class SearchIndex {
       return idx;
     } catch {
       return new SearchIndex();
+    }
+  }
+
+  // Chunked persistence for large corpora. The legacy serialize() above
+  // builds a single JSON string holding the whole index; at ~500k docs
+  // that string exceeds V8's max-string-length (~1 GB on x64) and save
+  // fails just like the vector index did before chunks-v1. The save path
+  // now emits three independent chunk streams (entries / inverted /
+  // docTerms) plus a meta record written last as the commit point. Each
+  // chunk targets `targetBytes` of JSON, building incrementally with a
+  // string-array + join to stay O(n) rather than O(n^2).
+  // See [[project-2026-05-22-vector-persistence-followups]] item #4.
+
+  get totalDocLengthForPersist(): number {
+    return this.totalDocLength;
+  }
+
+  setTotalDocLengthFromLoad(n: number): void {
+    this.totalDocLength = Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  }
+
+  *serializeEntriesChunks(
+    targetBytes = 16 * 1024 * 1024,
+  ): IterableIterator<{ index: number; json: string }> {
+    let buf: string[] = [];
+    let bufLen = 2; // for the surrounding []
+    let index = 0;
+    for (const [key, val] of this.entries) {
+      const itemJson = JSON.stringify([key, val]);
+      if (buf.length > 0 && bufLen + itemJson.length + 1 > targetBytes) {
+        yield { index, json: "[" + buf.join(",") + "]" };
+        index++;
+        buf = [];
+        bufLen = 2;
+      }
+      buf.push(itemJson);
+      bufLen += itemJson.length + 1;
+    }
+    if (buf.length > 0) yield { index, json: "[" + buf.join(",") + "]" };
+  }
+
+  *serializeInvertedChunks(
+    targetBytes = 16 * 1024 * 1024,
+  ): IterableIterator<{ index: number; json: string }> {
+    // One inverted entry is `[term, [obsId1, obsId2, ...]]`. Hot terms
+    // can have hundreds of thousands of postings; per-item JSON can be
+    // tens of MB on its own. The byte-size guard below catches that —
+    // we never pack multiple hot terms into one chunk.
+    let buf: string[] = [];
+    let bufLen = 2;
+    let index = 0;
+    for (const [term, ids] of this.invertedIndex) {
+      const itemJson = JSON.stringify([term, Array.from(ids)]);
+      if (buf.length > 0 && bufLen + itemJson.length + 1 > targetBytes) {
+        yield { index, json: "[" + buf.join(",") + "]" };
+        index++;
+        buf = [];
+        bufLen = 2;
+      }
+      buf.push(itemJson);
+      bufLen += itemJson.length + 1;
+    }
+    if (buf.length > 0) yield { index, json: "[" + buf.join(",") + "]" };
+  }
+
+  *serializeDocTermsChunks(
+    targetBytes = 16 * 1024 * 1024,
+  ): IterableIterator<{ index: number; json: string }> {
+    let buf: string[] = [];
+    let bufLen = 2;
+    let index = 0;
+    for (const [id, counts] of this.docTermCounts) {
+      const itemJson = JSON.stringify([id, Array.from(counts.entries())]);
+      if (buf.length > 0 && bufLen + itemJson.length + 1 > targetBytes) {
+        yield { index, json: "[" + buf.join(",") + "]" };
+        index++;
+        buf = [];
+        bufLen = 2;
+      }
+      buf.push(itemJson);
+      bufLen += itemJson.length + 1;
+    }
+    if (buf.length > 0) yield { index, json: "[" + buf.join(",") + "]" };
+  }
+
+  appendEntriesChunkJson(json: string): void {
+    let data: unknown;
+    try {
+      data = JSON.parse(json);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(data)) return;
+    for (const row of data) {
+      if (!Array.isArray(row) || row.length < 2) continue;
+      const [key, val] = row;
+      if (typeof key !== "string" || !val || typeof val !== "object") continue;
+      this.entries.set(key, val as IndexEntry);
+    }
+    this.sortedTerms = null;
+  }
+
+  appendInvertedChunkJson(json: string): void {
+    let data: unknown;
+    try {
+      data = JSON.parse(json);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(data)) return;
+    for (const row of data) {
+      if (!Array.isArray(row) || row.length < 2) continue;
+      const [term, ids] = row;
+      if (typeof term !== "string" || !Array.isArray(ids)) continue;
+      const existing = this.invertedIndex.get(term);
+      if (existing) {
+        for (const id of ids) existing.add(id);
+      } else {
+        this.invertedIndex.set(term, new Set(ids));
+      }
+    }
+    this.sortedTerms = null;
+  }
+
+  appendDocTermsChunkJson(json: string): void {
+    let data: unknown;
+    try {
+      data = JSON.parse(json);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(data)) return;
+    for (const row of data) {
+      if (!Array.isArray(row) || row.length < 2) continue;
+      const [id, counts] = row;
+      if (typeof id !== "string" || !Array.isArray(counts)) continue;
+      this.docTermCounts.set(id, new Map(counts));
     }
   }
 

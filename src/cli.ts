@@ -71,7 +71,7 @@ import { processStatIsRunning } from "./cli/process-state.js";
 import { renderSplash } from "./cli/splash.js";
 import { isFirstRun, readPrefs, resetPrefs, writePrefs } from "./cli/preferences.js";
 import { runOnboarding } from "./cli/onboarding.js";
-import { setBootVerbose } from "./logger.js";
+import { logger, setBootVerbose } from "./logger.js";
 import { hydrateProcessEnvFromFile } from "./config.js";
 import { VERSION } from "./version.js";
 import { getAllTools, ESSENTIAL_TOOLS } from "./mcp/tools-registry.js";
@@ -1483,7 +1483,21 @@ function spawnEngineBackground(
   if (!isDocker && typeof child.pid === "number") {
     writeEnginePidfile(child.pid);
   }
+  let lineBuf = "";
   child.stderr?.on("data", (chunk: Buffer) => {
+    // Forward the engine's stderr to the container log line-by-line for
+    // its whole lifetime. activeStartupStderr only covers the STARTUP
+    // window; without this, an engine crash hours later (the silent
+    // iii-engine wedge) leaves no trace in `docker logs`. Native engine
+    // only — in Docker mode this stream is the compose CLI's own.
+    if (!isDocker) {
+      lineBuf += chunk.toString("utf-8");
+      const lines = lineBuf.split("\n");
+      lineBuf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.trim()) process.stderr.write(`[iii-engine] ${line}\n`);
+      }
+    }
     activeStartupStderr.append(chunk);
   });
   child.on("exit", (code, signal) => {
@@ -1501,6 +1515,21 @@ function spawnEngineBackground(
         binary: bin,
       };
       vlog(`engine exited early: code=${code} signal=${signal}`);
+      // Always surface an unexpected engine exit to the container log, not
+      // just under --verbose. A graceful stop sends SIGTERM/SIGINT; any
+      // other exit (crash, OOM-kill, segfault) is the silent wedge we want
+      // loud so `docker logs` shows why the engine died.
+      const graceful = signal === "SIGTERM" || signal === "SIGINT";
+      if (!isDocker && !graceful) {
+        const tail = lineBuf.trim();
+        if (tail) process.stderr.write(`[iii-engine] ${tail}\n`);
+        logger.error("iii-engine exited unexpectedly", {
+          code,
+          signal,
+          binary: bin,
+          stderrTail: stderr.trim().slice(-2000) || undefined,
+        });
+      }
       if (IS_VERBOSE && stderr.trim()) {
         p.log.error(`engine stderr:\n${stderr}`);
       }
@@ -1835,8 +1864,8 @@ async function reconcilePersistedDockerEngine(): Promise<boolean> {
     process.exit(1);
   }
   await startWorkerForEngineState();
-  if (!(await waitForAgentmemoryReady(15000))) {
-    p.log.error("agentmemory worker did not become ready within 15s.");
+  if (!(await waitForAgentmemoryReady(readyTimeoutMs()))) {
+    p.log.error(`agentmemory worker did not become ready within ${readyTimeoutMs() / 1000}s (AGENTMEMORY_READY_TIMEOUT_MS).`);
     process.exit(1);
   }
   const consoleState = await ensureIiiConsole();
@@ -1887,6 +1916,13 @@ function portInUseDiagnostic(port: number): string {
   return IS_WINDOWS
     ? `  netstat -ano | findstr :${port}`
     : `  lsof -i :${port}   # or: ss -tlnp | grep :${port}`;
+}
+
+// How long startup waits for the worker to report ready before giving up.
+// A large store boots slower than the 15 s default (fork, 2026-10-18).
+function readyTimeoutMs(): number {
+  const raw = Number(process.env["AGENTMEMORY_READY_TIMEOUT_MS"]);
+  return Number.isFinite(raw) && raw > 0 ? raw : 15000;
 }
 
 async function waitForAgentmemoryReady(timeoutMs: number): Promise<boolean> {
@@ -2007,7 +2043,7 @@ async function main() {
   if (skipEngine) {
     if (IS_VERBOSE) p.log.info("Skipping engine check (--no-engine)");
     await import("./index.js");
-    if (await waitForAgentmemoryReady(15000)) {
+    if (await waitForAgentmemoryReady(readyTimeoutMs())) {
       const consoleState = await ensureIiiConsole();
       await maybeOfferGlobalInstall();
       printReadyHint(consoleState);
@@ -2044,8 +2080,8 @@ async function main() {
     if (detected === IIPINNED_VERSION) {
       adoptRunningEngine();
       await startWorkerForEngineState();
-      if (!(await waitForAgentmemoryReady(15000))) {
-        p.log.error("agentmemory worker did not become ready within 15s.");
+      if (!(await waitForAgentmemoryReady(readyTimeoutMs()))) {
+        p.log.error(`agentmemory worker did not become ready within ${readyTimeoutMs() / 1000}s (AGENTMEMORY_READY_TIMEOUT_MS).`);
         process.exit(1);
       }
       const consoleState = await ensureIiiConsole();
@@ -2156,8 +2192,8 @@ async function main() {
 
   s.stop(c.ok("iii-engine is ready"));
   await startWorkerForEngineState();
-  if (!(await waitForAgentmemoryReady(15000))) {
-    p.log.error("agentmemory worker did not become ready within 15s.");
+  if (!(await waitForAgentmemoryReady(readyTimeoutMs()))) {
+    p.log.error(`agentmemory worker did not become ready within ${readyTimeoutMs() / 1000}s (AGENTMEMORY_READY_TIMEOUT_MS).`);
     process.exit(1);
   }
   const consoleState = await ensureIiiConsole();
@@ -2998,8 +3034,8 @@ async function startServerForDemo(): Promise<() => Promise<void>> {
   }
 
   await startWorkerForEngineState();
-  if (!(await waitForAgentmemoryReady(15000))) {
-    p.log.error("agentmemory worker did not become ready within 15s.");
+  if (!(await waitForAgentmemoryReady(readyTimeoutMs()))) {
+    p.log.error(`agentmemory worker did not become ready within ${readyTimeoutMs() / 1000}s (AGENTMEMORY_READY_TIMEOUT_MS).`);
     process.exit(1);
   }
 

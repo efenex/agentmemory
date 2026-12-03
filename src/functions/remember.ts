@@ -4,10 +4,11 @@ import { KV, generateId, jaccardSimilarity } from "../state/schema.js";
 import { StateKV } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { memoryToObservation } from "../state/memory-utils.js";
+import { coldScanBackedOff, noteColdScanFailure } from "../state/memory-scan.js";
 import { deleteAccessLog } from "./access-tracker.js";
 import { recordAudit } from "./audit.js";
 import { getSearchIndex, isMemoryIndexReady, vectorIndexAddGuarded, vectorIndexRemove, flushIndexSave } from "./search.js";
-import { getAgentId } from "../config.js";
+import { isGraphExtractionEnabled, getAgentId } from "../config.js";
 import { logger } from "../logger.js";
 
 // Slicing by UTF-16 code unit can cut an astral character (emoji, some CJK
@@ -77,7 +78,8 @@ export function registerRememberFunction(sdk: ISdk, kv: StateKV): void {
         // falls back to the full scan so supersession never silently
         // stops working.
         const idx = getSearchIndex();
-        let candidateMemories: Memory[];
+        let candidateMemories: Memory[] = [];
+        let scanned = false;
         try {
           if (isMemoryIndexReady() && idx.size > 0) {
             // 50 hits, not 20: the shared index also holds observations,
@@ -94,16 +96,21 @@ export function registerRememberFunction(sdk: ISdk, kv: StateKV): void {
               ),
             );
             candidateMemories = loaded.filter((m): m is Memory => m !== null);
-          } else {
+          } else if (!coldScanBackedOff()) {
+            scanned = true;
             candidateMemories = await kv.list<Memory>(KV.memories);
           }
         } catch (err) {
           // Candidate generation is an optimization; a failure here must
-          // never block the save itself.
-          logger.warn("supersession candidate lookup failed, using full scan", {
+          // never block the save itself, and must not retry the same scan:
+          // on a large file-backed store a state::list can run past the
+          // engine invocation timeout, and a second scan (or a scan per
+          // queued save) keeps the engine thread pinned. Save without
+          // supersession and stop cold scans for a while.
+          if (scanned) noteColdScanFailure();
+          logger.warn("supersession candidate lookup failed, saving without supersession", {
             error: err instanceof Error ? err.message : JSON.stringify(err),
           });
-          candidateMemories = await kv.list<Memory>(KV.memories);
         }
         let supersededId: string | undefined;
         let supersededVersion = 1;
@@ -209,6 +216,37 @@ export function registerRememberFunction(sdk: ISdk, kv: StateKV): void {
           memory.title + " " + memory.content,
           { kind: "memory", logId: memory.id },
         );
+
+        // Feed the knowledge graph from saved memories the same way
+        // observation writes do (event::session::compressed in
+        // triggers/events.ts). Without this, Memory records — including
+        // bulk imports like in-repo doc ingestion or post-hoc lesson
+        // crystallization — never populate KV.graphNodes/Edges, so
+        // mem::reflect's graph-clustering path doesn't see them and
+        // ends up synthesizing only from lessons + semantic facts +
+        // crystals. Gated on the same GRAPH_EXTRACTION_ENABLED flag
+        // that the observation path already honors. Fire-and-forget;
+        // graph-extract is an LLM call that can take seconds and must
+        // not block the remember response.
+        if (isGraphExtractionEnabled()) {
+          // Fire-and-forget graph extraction. The Void action enqueues
+          // the work without returning a promise, so there's no async
+          // rejection to leak (the engine queue owns downstream
+          // failures); the try/catch guards only a synchronous enqueue
+          // throw. v3-d; replaces the removed sdk.triggerVoid (#773).
+          try {
+            sdk.trigger({
+              function_id: "mem::graph-extract",
+              payload: { observations: [memoryToObservation(memory)] },
+              action: TriggerAction.Void(),
+            });
+          } catch (err) {
+            logger.warn("graph-extract enqueue threw on remember", {
+              memId: memory.id,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
 
         if (supersededId) {
           await sdk.trigger({
