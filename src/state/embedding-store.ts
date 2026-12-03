@@ -123,12 +123,17 @@ export async function removeEmbedding(
   await kv.delete(shardScope(obsId), obsId);
 }
 
+// Collects one entry per shard that could not be listed, so a caller that
+// must not treat a partial load as complete (index persistence) can tell.
+export type ShardLoadReport = { failures: string[] };
+
 // Walk every shard and collect records into a single array. Failures on
 // individual shards are logged and skipped so a single corrupted shard
-// can't take down rebuild.
+// can't take down rebuild; they are also added to `report` when given.
 async function listAllShardedRecords(
   kv: StateKV,
   context: string,
+  report?: ShardLoadReport,
 ): Promise<StoredEmbedding[]> {
   const all: StoredEmbedding[] = [];
   let shardFailures = 0;
@@ -140,6 +145,9 @@ async function listAllShardedRecords(
       }
     } catch (err) {
       shardFailures++;
+      report?.failures.push(
+        `${scope}: ${err instanceof Error ? err.message.slice(0, 200) : String(err)}`,
+      );
       if (shardFailures <= 3) {
         logger.warn(`embedding-store: shard list failed (${context})`, {
           scope,
@@ -156,8 +164,9 @@ async function listAllShardedRecords(
 // in-memory index (possibly empty) or to the expensive re-embed path.
 export async function loadVectorIndexFromStore(
   kv: StateKV,
+  report?: ShardLoadReport,
 ): Promise<VectorIndex | null> {
-  const records = await listAllShardedRecords(kv, "load");
+  const records = await listAllShardedRecords(kv, "load", report);
   if (records.length === 0) return null;
 
   const idx = new VectorIndex();
@@ -195,8 +204,9 @@ export async function loadVectorIndexFromStore(
 // vector under a stale sessionId. Returns null if all shards are empty.
 export async function loadEmbeddingMap(
   kv: StateKV,
+  report?: ShardLoadReport,
 ): Promise<Map<string, Float32Array> | null> {
-  const records = await listAllShardedRecords(kv, "loadMap");
+  const records = await listAllShardedRecords(kv, "loadMap", report);
   if (records.length === 0) return null;
 
   const map = new Map<string, Float32Array>();

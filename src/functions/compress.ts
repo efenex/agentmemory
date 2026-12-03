@@ -1,4 +1,4 @@
-import { TriggerAction, type ISdk } from "iii-sdk";
+import { TriggerAction, type IIIClient } from "iii-sdk";
 import { readFileSync } from "node:fs";
 import { isManagedImagePath } from "../utils/image-store.js";
 import type {
@@ -65,7 +65,7 @@ function parseCompressionXml(
 }
 
 export function registerCompressFunction(
-  sdk: ISdk,
+  sdk: IIIClient,
   kv: StateKV,
   provider: MemoryProvider,
   metricsStore?: MetricsStore,
@@ -196,6 +196,7 @@ export function registerCompressFunction(
         const streamResults = await Promise.allSettled([
           sdk.trigger({
             function_id: "stream::set",
+            namespace: STREAM.engineNamespace,
             payload: {
               stream_name: STREAM.name,
               group_id: STREAM.group(data.sessionId),
@@ -205,6 +206,7 @@ export function registerCompressFunction(
           }),
           sdk.trigger({
             function_id: "stream::send",
+            namespace: STREAM.engineNamespace,
             payload: {
               stream_name: STREAM.name,
               group_id: STREAM.viewerGroup,

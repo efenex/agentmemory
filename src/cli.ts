@@ -122,6 +122,12 @@ if (args.includes("--version") || args.includes("-V")) {
 // agentmemory's current worker model cleanly — until the refactor lands.
 // Override env var AGENTMEMORY_III_VERSION lets users on the sandbox
 // model already point at a newer engine without us cutting a release.
+//
+// Fork note (iii 0.25.1 move): the worker now uses iii-sdk 0.25.1, whose
+// engine runs state/http as separate registry workers under Worker
+// Compose. Only the Docker image (docker/Dockerfile + docker/runtime/) is
+// ported to that runtime; this native launcher still renders
+// iii-config.yaml for the 0.11.2 builtin-worker engine and is NOT ported.
 const IIPINNED_VERSION =
   process.env["AGENTMEMORY_III_VERSION"] || "0.11.2";
 
@@ -3213,8 +3219,8 @@ async function runUpgrade() {
         label: "Refreshing dependencies (pnpm install)",
       });
       requireSuccess(installOk, "pnpm install");
-      runCommand(pnpmBin, ["up", "iii-sdk@0.11.2"], {
-        label: "Pinning iii-sdk@0.11.2",
+      runCommand(pnpmBin, ["up", "iii-sdk@0.25.1", "@iii-dev/helpers@0.25.1"], {
+        label: "Pinning iii-sdk@0.25.1 and @iii-dev/helpers@0.25.1",
         optional: true,
       });
     } else if (npmBin) {
@@ -3222,8 +3228,8 @@ async function runUpgrade() {
         label: "Refreshing dependencies (npm install)",
       });
       requireSuccess(installOk, "npm install");
-      runCommand(npmBin, ["install", "iii-sdk@0.11.2"], {
-        label: "Pinning iii-sdk@0.11.2",
+      runCommand(npmBin, ["install", "iii-sdk@0.25.1", "@iii-dev/helpers@0.25.1"], {
+        label: "Pinning iii-sdk@0.25.1 and @iii-dev/helpers@0.25.1",
         optional: true,
       });
     } else {

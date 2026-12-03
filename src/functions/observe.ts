@@ -1,4 +1,4 @@
-import { TriggerAction, type ISdk } from "iii-sdk";
+import { TriggerAction, type IIIClient } from "iii-sdk";
 import type { RawObservation, HookPayload, Origin } from "../types.js";
 
 const TOOL_HOOKS = new Set(["pre_tool_use", "post_tool_use", "post_tool_failure"]);
@@ -42,7 +42,7 @@ export function extractImage(d: unknown): string | undefined {
 }
 
 export function registerObserveFunction(
-  sdk: ISdk,
+  sdk: IIIClient,
   kv: StateKV,
   dedupMap?: DedupMap,
   maxObservationsPerSession?: number,
@@ -238,6 +238,7 @@ export function registerObserveFunction(
 
         await sdk.trigger({
           function_id: "stream::set",
+          namespace: STREAM.engineNamespace,
           payload: {
           stream_name: STREAM.name,
           group_id: STREAM.group(payload.sessionId),
@@ -248,6 +249,7 @@ export function registerObserveFunction(
 
         await sdk.trigger({
           function_id: "stream::send",
+          namespace: STREAM.engineNamespace,
           payload: {
             stream_name: STREAM.name,
             group_id: STREAM.viewerGroup,
@@ -343,6 +345,7 @@ export function registerObserveFunction(
           );
           await sdk.trigger({
             function_id: "stream::set",
+            namespace: STREAM.engineNamespace,
             payload: {
               stream_name: STREAM.name,
               group_id: STREAM.group(payload.sessionId),
@@ -352,6 +355,7 @@ export function registerObserveFunction(
           });
           await sdk.trigger({
             function_id: "stream::set",
+            namespace: STREAM.engineNamespace,
             payload: {
               stream_name: STREAM.name,
               group_id: STREAM.viewerGroup,

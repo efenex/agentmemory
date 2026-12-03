@@ -1,4 +1,4 @@
-import type { ISdk } from "iii-sdk";
+import type { IIIClient } from "iii-sdk";
 import type {
   Session,
   CompressedObservation,
@@ -58,7 +58,7 @@ async function runChunked<T>(
   }
 }
 
-export function registerExportImportFunction(sdk: ISdk, kv: StateKV): void {
+export function registerExportImportFunction(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction("mem::export", 
     async (data?: { maxSessions?: number; offset?: number }) => {
       const rawMax = Number(data?.maxSessions);
@@ -191,7 +191,7 @@ export function registerExportImportFunction(sdk: ISdk, kv: StateKV): void {
         "narrow the range with ?maxSessions / ?offset, or export fewer collections; the non-session collections (memories, graph, semantic, actions, lessons, ...) are not yet paginated",
       );
       if (oversized) {
-        logger.warn("Export exceeds transport frame limit", {
+        logger.warn("Export exceeds transport message limit", {
           bytes: oversized.bytes,
         });
         return oversized;

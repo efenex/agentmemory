@@ -1,4 +1,5 @@
 import { registerWorker, TriggerAction } from "iii-sdk";
+import { withRegistrationDefaults } from "./runtime/registration.js";
 import {
   hydrateProcessEnvFromFile,
   loadConfig,
@@ -21,6 +22,17 @@ import {
   createImageEmbeddingProvider,
 } from "./providers/index.js";
 import { StateKV } from "./state/kv.js";
+import {
+  assertStateReady,
+  resolveStateReadyTimeoutMs,
+  waitForStateReady,
+} from "./state/state-readiness.js";
+import { setBootPhase } from "./runtime/boot-state.js";
+import {
+  describeError,
+  getIndexIntegrity,
+  recordIndexLoadFailure,
+} from "./state/index-integrity.js";
 import { KV } from "./state/schema.js";
 import { VectorIndex } from "./state/vector-index.js";
 import { HybridSearch } from "./state/hybrid-search.js";
@@ -122,6 +134,9 @@ function workerPidfilePath(): string {
   return runtimeMetadataPath("worker.pid");
 }
 function writeWorkerPidfile(): void {
+  // Under Worker Compose (the Docker image) the compose daemon owns the
+  // worker process; its supervised PID is authoritative.
+  if (process.env["III_COMPOSE_FILE"]) return;
   try {
     const p = workerPidfilePath();
     mkdirSync(dirname(p), { recursive: true });
@@ -205,7 +220,10 @@ async function main() {
   );
   bootLog(`Streams: ws://localhost:${config.streamsPort}`);
 
-  const sdk = registerWorker(config.engineUrl, {
+  // withRegistrationDefaults: AGENTMEMORY_LOCAL_DISPATCH=false turns off
+  // iii 0.25's in-process dispatch of the worker's calls to its own
+  // functions (default on), sending them through the engine again.
+  const sdk = withRegistrationDefaults(registerWorker(config.engineUrl, {
     workerName: "agentmemory",
     invocationTimeoutMs: 180000,
     otel: {
@@ -225,11 +243,34 @@ async function main() {
       language: "node",
       framework: "iii-sdk",
     },
-  });
+  }));
 
   writeWorkerPidfile();
+  setBootPhase("waiting-for-state");
 
   const kv = new StateKV(sdk);
+  // Nothing below may touch state::* before the state worker has registered
+  // its functions: under Worker Compose it is reported ready before it has
+  // loaded the store, and every boot read in between failed with
+  // function_not_found (index load, embedding shards), leaving an empty
+  // index. A timeout or a non-retryable probe error is fatal: main() exits
+  // and the supervisor restarts the worker, instead of booting "Ready" with
+  // nothing loaded.
+  const stateReadyTimeoutMs = resolveStateReadyTimeoutMs();
+  const stateReadiness = await waitForStateReady(sdk, {
+    timeoutMs: stateReadyTimeoutMs,
+    onWaiting: (error) =>
+      console.warn(
+        `[agentmemory] Waiting up to ${Math.round(stateReadyTimeoutMs / 1000)}s for the state worker to register state::get and state::list (${error})`,
+      ),
+  });
+  assertStateReady(stateReadiness);
+  if (stateReadiness.attempts > 1) {
+    bootLog(
+      `State worker ready after ${stateReadiness.waitedMs}ms (${stateReadiness.attempts} attempts)`,
+    );
+  }
+  setBootPhase("loading-index");
   const secret = getEnvVar("AGENTMEMORY_SECRET");
   const metricsStore = new MetricsStore(kv);
   const dedupMap = new DedupMap();
@@ -429,7 +470,10 @@ async function main() {
   setIndexPersistence(indexPersistence);
 
   const loaded = await indexPersistence.load().catch((err) => {
-    console.warn(`[agentmemory] Failed to load persisted index:`, err);
+    // A throw here (not a failed read, which load() records itself) still
+    // means the persisted index was not read: keep it untouched.
+    recordIndexLoadFailure([`load threw: ${describeError(err)}`]);
+    console.error(`[agentmemory] Failed to load persisted index; index saves are disabled until restart:`, err);
     return null;
   });
   if (loaded?.bm25 && loaded.bm25.size > 0) {
@@ -518,6 +562,8 @@ async function main() {
     needsRebuild,
     loadedBm25: loaded?.bm25 ? `SearchIndex(size=${loaded.bm25.size})` : "null",
     loadedVectorSize: loaded?.vector?.size ?? null,
+    loadErrors: loaded ? loaded.errors.length : "load threw",
+    indexPersist: getIndexIntegrity().persist,
   });
 
   if (needsRebuild) {
@@ -589,6 +635,11 @@ async function main() {
       );
     }
   }
+
+  // Index load (and the legacy backfill) is done: livez may report healthy.
+  // A failed load still gets here, but with index saves blocked and livez
+  // reporting status "degraded" with the reasons.
+  setBootPhase("ready");
 
   // Ready / Endpoints lines are emitted via `bootLog` so they're
   // buffered in quiet mode and printed verbatim under --verbose. The

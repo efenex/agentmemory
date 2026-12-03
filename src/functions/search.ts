@@ -1,10 +1,11 @@
-import type { ISdk } from 'iii-sdk'
+import type { IIIClient } from 'iii-sdk'
 import type { CompactSearchResult, CompressedObservation, Memory, SearchResult, Session } from '../types.js'
 import { KV } from '../state/schema.js'
 import { StateKV } from '../state/kv.js'
 import { SearchIndex } from '../state/search-index.js'
 import { VectorIndex } from '../state/vector-index.js'
-import { loadEmbeddingMap, persistEmbedding } from '../state/embedding-store.js'
+import { loadEmbeddingMap, persistEmbedding, type ShardLoadReport } from '../state/embedding-store.js'
+import { beginIndexRebuild, describeError, endIndexRebuild } from '../state/index-integrity.js'
 import type { EmbeddingProvider } from '../types.js'
 import { memoryToObservation } from '../state/memory-utils.js'
 import { recordAccessBatch } from './access-tracker.js'
@@ -390,7 +391,95 @@ export async function indexRecords(
   return count
 }
 
-export async function rebuildIndex(kv: StateKV): Promise<number> {
+// Boot-time listings retry while the state worker is still registering
+// (function_not_found) or answering slowly (timeouts, connection resets);
+// any other error (payload_too_large, ...) fails at once. One budget is
+// shared by every listing of a rebuild so a state worker that stays down
+// holds the rebuild for a bounded time. Ported from upstream #1626/#1660.
+const listRetry = { attempts: 8, baseMs: 2500, budgetMs: 70_000 }
+
+export function setRebuildListRetryForTests(
+  opts: Partial<typeof listRetry> | null,
+): void {
+  Object.assign(
+    listRetry,
+    opts ?? { attempts: 8, baseMs: 2500, budgetMs: 70_000 },
+  )
+}
+
+function isStateNotReadyError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code
+  if (code === 'function_not_found' || code === 'invocation_timeout' || code === 'timeout') return true
+  const message = err instanceof Error ? err.message : String(err)
+  return /function_not_found|Function state::\w+ not found|timed out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EPIPE/i.test(message)
+}
+
+type ListBudget = { deadline: number }
+
+async function listWithRetry<T>(
+  kv: StateKV,
+  scope: string,
+  budget: ListBudget,
+): Promise<{ ok: true; rows: T[] } | { ok: false; error: string }> {
+  let attempts = 0
+  for (;;) {
+    attempts++
+    try {
+      return { ok: true, rows: await kv.list<T>(scope) }
+    } catch (err) {
+      const left = budget.deadline - performance.now()
+      if (!isStateNotReadyError(err) || attempts >= listRetry.attempts || left <= 0) {
+        return { ok: false, error: `${describeError(err)} (after ${attempts} attempt(s))` }
+      }
+      await delay(Math.min(listRetry.baseMs * attempts, left))
+    }
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+// Rebuilds BM25 (and the vector index) from the stored memories and
+// observations. Every source that fails to load is recorded with
+// endIndexRebuild(); an incomplete rebuild still serves queries but
+// IndexPersistence refuses to save it over the persisted index.
+//
+// Single-flight: boot, the lazy search path and lineage can all ask for a
+// rebuild. Two overlapping runs would each clear() the shared index, and the
+// one that ends last would decide the save gate for an index the other also
+// wrote into, so a caller that arrives during a run gets that run's result.
+let inflightRebuild: Promise<number> | null = null
+
+export function rebuildIndex(kv: StateKV): Promise<number> {
+  if (inflightRebuild) return inflightRebuild
+  const run = (async () => {
+    beginIndexRebuild()
+    const failures: string[] = []
+    try {
+      return await runRebuildIndex(kv, failures)
+    } catch (err) {
+      failures.push(`aborted: ${describeError(err)}`)
+      throw err
+    } finally {
+      endIndexRebuild(failures)
+      if (failures.length > 0) {
+        logger.error(
+          'rebuildIndex: INCOMPLETE - some sources did not load; the rebuilt index serves queries but will not be persisted',
+          { failures: failures.length, first: failures.slice(0, 5) },
+        )
+      }
+    }
+  })()
+  inflightRebuild = run
+  void run.then(
+    () => { inflightRebuild = null },
+    () => { inflightRebuild = null },
+  )
+  return run
+}
+
+async function runRebuildIndex(kv: StateKV, failures: string[]): Promise<number> {
   const idx = getSearchIndex()
   idx.clear()
   memoryIndexReady = false
@@ -409,14 +498,19 @@ export async function rebuildIndex(kv: StateKV): Promise<number> {
   rebuildFromStore = 0
   rebuildReembedQueued = 0
   rebuildExpectedDim = currentEmbeddingProvider?.dimensions ?? 0
+  const shardReport: ShardLoadReport = { failures: [] }
   rebuildEmbeddingCache = vectorIndex
-    ? await loadEmbeddingMap(kv).catch((err) => {
+    ? await loadEmbeddingMap(kv, shardReport).catch((err) => {
         logger.warn("rebuildIndex: loadEmbeddingMap failed; falling back to re-embed", {
           error: err instanceof Error ? err.message : String(err),
         })
+        shardReport.failures.push(`embeddings: ${describeError(err)}`)
         return null
       })
     : null
+  // A shard that did not load leaves its vectors to the provider re-embed,
+  // which can fail or lag: the vector side is not known to be complete.
+  for (const f of shardReport.failures) failures.push(`embedding shard ${f}`)
   logger.info("rebuildIndex: loadEmbeddingMap done", {
     durationMs: Date.now() - tEmbMap,
     size: rebuildEmbeddingCache?.size ?? 0,
@@ -428,19 +522,25 @@ export async function rebuildIndex(kv: StateKV): Promise<number> {
   // scopes, so they need a separate walk. Without this, mem::remember
   // entries vanish from BM25 on every restart even after the live-write
   // fix in remember.ts.
+  const budget: ListBudget = { deadline: performance.now() + listRetry.budgetMs }
   let memories: Memory[] = []
   let memoriesLoaded = false
-  try {
-    memories = await kv.list<Memory>(KV.memories)
+  const memList = await listWithRetry<Memory>(kv, KV.memories, budget)
+  if (memList.ok) {
+    memories = memList.rows
     memoriesLoaded = true
-  } catch (err) {
-    logger.warn('rebuildIndex: failed to load memories', {
-      error: err instanceof Error ? err.message : String(err),
-    })
+  } else {
+    failures.push(`memories: ${memList.error}`)
+    logger.warn('rebuildIndex: failed to load memories', { error: memList.error })
   }
 
   const tListStart = Date.now()
-  const sessions = await kv.list<Session>(KV.sessions)
+  const sessList = await listWithRetry<Session>(kv, KV.sessions, budget)
+  if (!sessList.ok) {
+    failures.push(`sessions: ${sessList.error}`)
+    logger.warn('rebuildIndex: failed to load sessions', { error: sessList.error })
+  }
+  const sessions = sessList.ok ? sessList.rows : []
   logger.info("rebuildIndex: kv.list(sessions) returned", {
     durationMs: Date.now() - tListStart,
     length: Array.isArray(sessions) ? sessions.length : null,
@@ -467,6 +567,7 @@ export async function rebuildIndex(kv: StateKV): Promise<number> {
     }
   }
   if (failedSessions.length > 0) {
+    failures.push(`observations: ${failedSessions.length} session(s) did not load`)
     logger.warn('rebuildIndex: failed to load observations for sessions', { failedSessions })
   }
 
@@ -673,7 +774,7 @@ export async function rebuildVectorMissing(
   return { checked, attempted, embedded, failed, skipped, capped };
 }
 
-export function registerSearchFunction(sdk: ISdk, kv: StateKV): void {
+export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction(
     "mem::vector::backfill-missing",
     async (data: { maxToEmbed?: number } = {}): Promise<{

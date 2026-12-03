@@ -1,0 +1,118 @@
+# iii 0.25 Worker Compose project for the fork's Docker image.
+#
+# The engine (iii 0.25.1, the binary in this image) runs only its own
+# built-in workers; state and http are separate registry packages that
+# Compose supervises next to the agentmemory worker. Ported from upstream
+# deploy/runtime/worker-compose.yaml (36bdbe9, 4f758ef), adapted to the
+# fork's deployment:
+#   - state keeps the kv adapter, store_method file_based, at
+#     /data/state_store.db (same path the 0.11.2 in-engine iii-state used).
+#   - iii-stream is still built into the 0.25.1 engine and configurable here
+#     (unlike queue/cron/pubsub), so the viewer stream stays on port 3112
+#     with its kv store at /data/stream_store.
+#   - The worker manager binds 0.0.0.0:49134 as before; the host publish
+#     (127.0.0.1:49134 on griffin) is what restricts exposure.
+#   - Packages are resolved from worker-compose.lock (sha256 per platform)
+#     and baked into the image at build time; the entrypoint starts Compose
+#     with --frozen, so boot does not contact api.workers.iii.dev.
+#   - The agentmemory worker gets the container environment through
+#     env_file (written by the entrypoint, III_* and HOME/PATH excluded),
+#     not an allowlist. On 0.25.1 the workers were also seen inheriting the
+#     daemon environment; env_file keeps the forwarding explicit.
+#   - Worker stdout/stderr go to Compose's retained logs under
+#     $III_COMPOSE_STATE_DIR/<project>/agentmemory/logs/<container>.log,
+#     not to `docker logs` (which shows the Compose daemon's progress).
+#
+# ${VAR} is resolved by iii compose from the daemon environment. iii 0.25.1
+# has no usable default syntax (`${VAR:-x}` yields "-x", `${VAR:x}` is
+# rejected), so docker/entrypoint.sh exports every variable used here.
+# Keep worker-compose.lock next to this file: --frozen reads <stem>.lock.
+namespace: agentmemory
+startup_timeout: ${AGENTMEMORY_COMPOSE_STARTUP_TIMEOUT}
+stop_timeout: 20s
+required_default: true
+engine:
+  url: ws://127.0.0.1:49134
+  workers:
+    configuration:
+      adapter:
+        name: fs
+        config:
+          directory: /data/config
+    iii-worker-manager:
+      host: 0.0.0.0
+      port: 49134
+    iii-stream:
+      host: 0.0.0.0
+      port: 3112
+      adapter:
+        name: kv
+        config:
+          store_method: file_based
+          file_path: /data/stream_store
+containers:
+  state:
+    worker: package://api.workers.iii.dev/state
+    version: "0.22.22"
+    config_name: state
+    restart:
+      condition: on-failure
+      delay: 500ms
+      max_delay: 30s
+      max_attempts: 5
+      window: 60s
+    environment:
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX}"
+    config_override:
+      adapter:
+        name: kv
+        config:
+          store_method: file_based
+          file_path: /data/state_store.db
+          save_interval_ms: "${AGENTMEMORY_STATE_SAVE_INTERVAL_MS}"
+  http:
+    worker: package://api.workers.iii.dev/http
+    version: "0.22.8"
+    config_name: http
+    restart:
+      condition: on-failure
+      delay: 500ms
+      max_delay: 30s
+      max_attempts: 5
+      window: 60s
+    environment:
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX}"
+    config_override:
+      host: 0.0.0.0
+      port: 3111
+      default_timeout: 180000
+      cors:
+        allowed_origins: ["http://localhost:3111", "http://localhost:3113", "http://127.0.0.1:3111", "http://127.0.0.1:3113"]
+        allowed_methods: [GET, POST, PUT, DELETE, OPTIONS]
+  agentmemory:
+    worker: path://.
+    working_dir: /opt/agentmemory
+    start_after: [state, http]
+    startup_timeout: ${AGENTMEMORY_COMPOSE_STARTUP_TIMEOUT}
+    config_name: agentmemory
+    restart:
+      condition: on-failure
+      delay: 500ms
+      max_delay: 30s
+      max_attempts: 5
+      window: 60s
+    scripts:
+      run: node /opt/agentmemory/dist/index.mjs
+    env_file:
+      - /opt/agentmemory/runtime/agentmemory.env
+    environment:
+      HOME: /home/node
+      PATH: /usr/local/bin:/usr/bin:/bin
+      AGENTMEMORY_DATA_DIR: /data
+      AGENTMEMORY_RUNTIME_DIR: /home/node/.agentmemory
+      III_ENGINE_URL: ws://127.0.0.1:49134
+      III_ENGINE_PORT: "49134"
+      III_REST_PORT: "3111"
+      III_STREAM_PORT: "3112"
+      III_VIEWER_PORT: "3113"
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX}"

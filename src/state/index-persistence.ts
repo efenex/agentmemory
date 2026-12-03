@@ -7,7 +7,13 @@ import {
   backfillEmbeddingStoreFromIndex,
   isEmbeddingStoreEmpty,
   loadVectorIndexFromStore,
+  type ShardLoadReport,
 } from "./embedding-store.js";
+import {
+  describeError,
+  indexPersistBlockReason,
+  recordIndexLoadFailure,
+} from "./index-integrity.js";
 
 const DEBOUNCE_MS = 5000;
 const FAILURE_LOG_THROTTLE_MS = 60_000;
@@ -63,6 +69,7 @@ type Bm25Meta = {
 export class IndexPersistence {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private lastFailureLogAt = 0;
+  private lastBlockedLogAt = 0;
 
   constructor(
     private kv: StateKV,
@@ -85,6 +92,15 @@ export class IndexPersistence {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
+    }
+    // Never write an index that was not built from every source: the save
+    // replaces the persisted copy (or, at size 0, deletes it). See
+    // index-integrity.ts. Covers the debounced, delete-flush and shutdown
+    // saves, which all come through here.
+    const blocked = indexPersistBlockReason();
+    if (blocked) {
+      this.logBlocked(blocked);
+      return;
     }
     try {
       await this.saveBm25(this.bm25);
@@ -221,16 +237,36 @@ export class IndexPersistence {
     }
   }
 
+  // errors: one entry per read that threw or chunk the meta names but the
+  // store did not return. Any error also blocks later saves for this
+  // process (recordIndexLoadFailure), so a partial load is served from
+  // memory but never written back over the persisted index.
   async load(): Promise<{
     bm25: SearchIndex | null;
     vector: VectorIndex | null;
+    errors: string[];
   }> {
     let bm25: SearchIndex | null = null;
     let vector: VectorIndex | null = null;
+    const errors: string[] = [];
+    // A missing key reads as null; only a thrown read is a failure.
+    const read = async <T>(scope: string, key: string): Promise<T | null> => {
+      try {
+        return await this.kv.get<T>(scope, key);
+      } catch (err) {
+        errors.push(`${scope}/${key}: ${describeError(err)}`);
+        return null;
+      }
+    };
+    const readChunk = async (scope: string): Promise<string | null> => {
+      const json = await read<string>(scope, "data");
+      if (json === null && !errors.some((e) => e.startsWith(`${scope}/`))) {
+        errors.push(`${scope}/data: missing chunk named by the meta`);
+      }
+      return typeof json === "string" ? json : null;
+    };
 
-    const bm25Meta = await this.kv
-      .get<Bm25Meta>(KV.bm25Index, "bm25.meta")
-      .catch(() => null);
+    const bm25Meta = await read<Bm25Meta>(KV.bm25Index, "bm25.meta");
     if (
       bm25Meta &&
       bm25Meta.format === BM25_FORMAT &&
@@ -238,41 +274,29 @@ export class IndexPersistence {
     ) {
       bm25 = new SearchIndex();
       for (let i = 0; i < (bm25Meta.entryChunks ?? 0); i++) {
-        const chunkJson = await this.kv
-          .get<string>(bm25ChunkScope("entries", i), "data")
-          .catch(() => null);
-        if (typeof chunkJson === "string") bm25.appendEntriesChunkJson(chunkJson);
+        const chunkJson = await readChunk(bm25ChunkScope("entries", i));
+        if (chunkJson !== null) bm25.appendEntriesChunkJson(chunkJson);
       }
       for (let i = 0; i < (bm25Meta.invertedChunks ?? 0); i++) {
-        const chunkJson = await this.kv
-          .get<string>(bm25ChunkScope("inverted", i), "data")
-          .catch(() => null);
-        if (typeof chunkJson === "string")
-          bm25.appendInvertedChunkJson(chunkJson);
+        const chunkJson = await readChunk(bm25ChunkScope("inverted", i));
+        if (chunkJson !== null) bm25.appendInvertedChunkJson(chunkJson);
       }
       for (let i = 0; i < (bm25Meta.docTermsChunks ?? 0); i++) {
-        const chunkJson = await this.kv
-          .get<string>(bm25ChunkScope("docTerms", i), "data")
-          .catch(() => null);
-        if (typeof chunkJson === "string")
-          bm25.appendDocTermsChunkJson(chunkJson);
+        const chunkJson = await readChunk(bm25ChunkScope("docTerms", i));
+        if (chunkJson !== null) bm25.appendDocTermsChunkJson(chunkJson);
       }
       bm25.setTotalDocLengthFromLoad(bm25Meta.totalDocLength ?? 0);
     } else {
       // Legacy single-blob format. Loads only if the string fits within
       // V8's max-string-length; at large corpus sizes this throws and we
       // fall through to an empty index + rebuild path.
-      const bm25Data = await this.kv
-        .get<string>(KV.bm25Index, "data")
-        .catch(() => null);
+      const bm25Data = await read<string>(KV.bm25Index, "data");
       if (bm25Data && typeof bm25Data === "string") {
         bm25 = SearchIndex.deserialize(bm25Data);
       }
     }
 
-    const meta = await this.kv
-      .get<VectorMeta>(KV.bm25Index, "vectors.meta")
-      .catch(() => null);
+    const meta = await read<VectorMeta>(KV.bm25Index, "vectors.meta");
     if (
       meta &&
       meta.format === VECTOR_FORMAT &&
@@ -281,18 +305,14 @@ export class IndexPersistence {
     ) {
       vector = new VectorIndex();
       for (let i = 0; i < meta.chunks; i++) {
-        const chunkJson = await this.kv
-          .get<string>(vectorChunkScope(i), "data")
-          .catch(() => null);
-        if (typeof chunkJson === "string") vector.appendChunkJson(chunkJson);
+        const chunkJson = await readChunk(vectorChunkScope(i));
+        if (chunkJson !== null) vector.appendChunkJson(chunkJson);
       }
     } else {
       // Legacy single-blob format. Only loads if it fits within V8's max
       // string length — once persistence runs in the new format we keep
       // the legacy key untouched (upstream's call to clean it up).
-      const vecData = await this.kv
-        .get<string>(KV.bm25Index, "vectors")
-        .catch(() => null);
+      const vecData = await read<string>(KV.bm25Index, "vectors");
       if (vecData && typeof vecData === "string") {
         vector = VectorIndex.deserialize(vecData);
       }
@@ -303,7 +323,9 @@ export class IndexPersistence {
     // mid-save crash before vectors.meta committed). Rebuild from the
     // per-obs embedding store — no provider re-embed, just KV reads.
     if (!vector || vector.size === 0) {
-      const rebuilt = await loadVectorIndexFromStore(this.kv);
+      const shardReport: ShardLoadReport = { failures: [] };
+      const rebuilt = await loadVectorIndexFromStore(this.kv, shardReport);
+      errors.push(...shardReport.failures);
       if (rebuilt) {
         vector = rebuilt;
         logger.info(
@@ -324,7 +346,17 @@ export class IndexPersistence {
       }
     }
 
-    return { bm25, vector };
+    if (errors.length > 0) {
+      recordIndexLoadFailure(errors);
+      logger.error(
+        "index persistence: loading the persisted index FAILED; serving what " +
+          "loaded from memory and refusing every index save until restart so " +
+          "the persisted copy stays untouched",
+        { errors: errors.length, first: errors.slice(0, 5) },
+      );
+    }
+
+    return { bm25, vector, errors };
   }
 
   // First-boot migration after upgrade: chunked load gave us an in-memory
@@ -354,6 +386,18 @@ export class IndexPersistence {
       clearTimeout(this.timer);
       this.timer = null;
     }
+  }
+
+  private logBlocked(reason: string): void {
+    const now = Date.now();
+    if (now - this.lastBlockedLogAt < FAILURE_LOG_THROTTLE_MS) return;
+    this.lastBlockedLogAt = now;
+    logger.error(
+      "index persistence: NOT saving the BM25/vector index; the in-memory " +
+        "index was not built from every source and would overwrite the " +
+        "persisted one",
+      { reason },
+    );
   }
 
   private logFailure(err: unknown): void {
