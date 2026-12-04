@@ -61,6 +61,15 @@ beforeAll(async () => {
   await git(main, "commit", "-qm", "init");
   await git(main, "worktree", "add", "-q", "-b", "wtone", join(tmp, "wtone"));
   await git(main, "worktree", "add", "-q", "-b", "wttwo", join(tmp, "wttwo"));
+  // Two separate clones with one basename (griffin: ~/ga-tick/gitops-assistant
+  // and ~/src/gitops-assistant), whose docs differ.
+  for (const [dir, body] of [["clonea", "# C\n\nversion one\n"], ["cloneb", "# C\n\nversion two\n"]]) {
+    const c = join(tmp, dir, "samename");
+    mkdirSync(join(c, "docs"), { recursive: true });
+    writeFileSync(join(c, ".agentmemory-ingest"), "docs/*.md\n");
+    writeFileSync(join(c, "docs", "c.md"), body);
+    await git(c, "init", "-q");
+  }
   mkdirSync(join(tmp, "plaindir", "docs"), { recursive: true });
   writeFileSync(join(tmp, "plaindir", ".agentmemory-ingest"), "docs/*.md\n");
   writeFileSync(join(tmp, "plaindir", "docs", "b.md"), "# B\n");
@@ -104,6 +113,18 @@ describe("import-repo-docs.sh worktree identity", () => {
     const r = await importDocs([], ["--repo", join(tmp, "wtone")]);
     expect(r.keys).toEqual(["mainrepo:docs/a.md"]);
     expect(r.posts[0].body.content.startsWith("[Repo doc] mainrepo: docs/a.md")).toBe(true);
+  }, 60_000);
+
+  it("two clones with one basename: only the first in project order imports, every run", async () => {
+    const hashes = join(tmp, "clones.json");
+    const projects = [join(tmp, "clonea", "samename"), join(tmp, "cloneb", "samename")];
+    const first = await importDocs(projects, [], hashes);
+    expect(first.posts).toHaveLength(1);
+    expect(first.posts[0].body.content).toContain("version one");
+    expect(first.stdout.match(/^\[samename\] scanning/gm)).toHaveLength(1);
+    // Before the fix the second clone re-imported its differing copy on every run.
+    const again = await importDocs(projects, [], hashes);
+    expect(again.posts).toHaveLength(0);
   }, 60_000);
 
   it("a directory outside git keeps its basename", async () => {
