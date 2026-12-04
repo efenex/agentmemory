@@ -70,6 +70,9 @@ beforeAll(async () => {
     writeFileSync(join(c, "docs", "c.md"), body);
     await git(c, "init", "-q");
   }
+  // A same-named checkout without a manifest, sorting before one with it.
+  mkdirSync(join(tmp, "aaempty", "samename"), { recursive: true });
+  await git(join(tmp, "aaempty", "samename"), "init", "-q");
   mkdirSync(join(tmp, "plaindir", "docs"), { recursive: true });
   writeFileSync(join(tmp, "plaindir", ".agentmemory-ingest"), "docs/*.md\n");
   writeFileSync(join(tmp, "plaindir", "docs", "b.md"), "# B\n");
@@ -125,6 +128,13 @@ describe("import-repo-docs.sh worktree identity", () => {
     // Before the fix the second clone re-imported its differing copy on every run.
     const again = await importDocs(projects, [], hashes);
     expect(again.posts).toHaveLength(0);
+  }, 60_000);
+
+  it("a same-named checkout without a manifest does not shadow one with it", async () => {
+    const r = await importDocs([join(tmp, "aaempty", "samename"), join(tmp, "clonea", "samename")]);
+    expect(r.keys).toEqual(["samename:docs/c.md"]);
+    expect(r.posts).toHaveLength(1);
+    expect(r.stdout).toMatch(/skipped_no_manifest=1/);
   }, 60_000);
 
   it("a directory outside git keeps its basename", async () => {

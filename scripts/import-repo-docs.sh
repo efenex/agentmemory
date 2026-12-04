@@ -772,6 +772,12 @@ else
     ident=$(repo_identity "$repo_path")
     scan_root="${ident%%$'\t'*}"
     name="${ident#*$'\t'}"
+    # No manifest: skip before claiming the name, so a same-named checkout
+    # without one cannot shadow the one that has it.
+    if [[ ! -f "$scan_root/.agentmemory-ingest" ]]; then
+      skipped_no_manifest=$((skipped_no_manifest+1))
+      continue
+    fi
     [[ "$seen_names" == *$'\n'"$name"$'\n'* ]] && continue
     seen_names+="$name"$'\n'
     process_repo "$scan_root" "$name"
