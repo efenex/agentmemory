@@ -43,6 +43,13 @@
 #   manifest at the root get scanned. Pass --repo <path> to force a
 #   specific repo without going through slug resolution.
 #
+# Worktrees map to their repo: a git worktree is keyed, grouped and
+# labelled with the name of its main checkout (repo_identity), not its own
+# directory name. Each repo is scanned once per run, from the main checkout
+# when that has a manifest. Before this, every worktree-as-project
+# re-imported the whole doc set under its own name (measured on griffin
+# 2026-12-04: 18 names x 810 files for one gitops-assistant repo).
+#
 # Idempotency:
 #   Per-file SHA-256 sidecar at ~/.agentmemory/.import-doc-hashes.json.
 #   Files whose content hash matches the previous import are skipped
@@ -130,6 +137,31 @@ slug_to_path() {
     fi
   done
   printf '%s' "$best"
+}
+
+# Print "<scan-root>\t<project-name>" for a repo path. For a linked git
+# worktree, both come from the main checkout (the parent of the common
+# .git dir), so all worktrees of one repo share one project name and one
+# scan. A bare common dir (`foo.git`) names the project `foo` and keeps
+# the given path as the scan root. Not a git repo, or no git: the path
+# itself and its basename (the old behaviour).
+repo_identity() {
+  local path="$1" common root name
+  common=$(git -C "$path" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  if [[ -n "$common" && "$(basename "$common")" == ".git" ]]; then
+    root=$(dirname "$common")
+    name=$(basename "$root")
+    if [[ -f "$root/.agentmemory-ingest" ]]; then
+      printf '%s\t%s' "$root" "$name"
+    else
+      printf '%s\t%s' "$path" "$name"
+    fi
+  elif [[ -n "$common" ]]; then
+    name=$(basename "$common"); name="${name%.git}"
+    printf '%s\t%s' "$path" "$name"
+  else
+    printf '%s\t%s' "$path" "$(basename "$path")"
+  fi
 }
 
 # Enumerate matching files in $1 (repo root) using the manifest at $2.
@@ -520,8 +552,8 @@ session_ids_for() {
 # hash-gate per file, POST per chunk.
 process_repo() {
   local repo_path="$1"
-  local project_basename
-  project_basename="$(basename "$repo_path")"
+  local project_basename="${2:-}"
+  [[ -n "$project_basename" ]] || project_basename="$(basename "$repo_path")"
 
   local manifest="$repo_path/.agentmemory-ingest"
   if [[ ! -f "$manifest" ]]; then
@@ -721,14 +753,34 @@ process_repo() {
 # Source: explicit --repo wins; otherwise enumerate via Claude projects.
 if [[ -n "$EXPLICIT_REPO" ]]; then
   [[ -d "$EXPLICIT_REPO" ]] || { echo "not a directory: $EXPLICIT_REPO" >&2; exit 1; }
-  process_repo "$EXPLICIT_REPO"
+  # An explicit worktree is scanned as given, but keyed by its repo's name.
+  ident=$(repo_identity "$EXPLICIT_REPO")
+  process_repo "$EXPLICIT_REPO" "${ident#*$'\t'}"
 else
+  # Project names already scanned this run, newline-separated (bash 3.2:
+  # no associative arrays). Deduped by name, not path: the name is the
+  # sidecar key and the content label, so two scans under one name only
+  # re-import each other's docs. Main checkouts sort before worktrees
+  # (repo_identity returns the main root when it has a manifest), and the
+  # first scan of a name wins.
+  seen_names=$'\n'
   for proj_dir in "$PROJECTS_DIR"/*/; do
     slug=$(basename "$proj_dir")
     [[ "$slug" == *"claude-mem"* ]] && continue  # observer junk
     repo_path=$(slug_to_path "$slug")
     [[ -z "$repo_path" || ! -d "$repo_path" ]] && continue
-    process_repo "$repo_path"
+    ident=$(repo_identity "$repo_path")
+    scan_root="${ident%%$'\t'*}"
+    name="${ident#*$'\t'}"
+    # No manifest: skip before claiming the name, so a same-named checkout
+    # without one cannot shadow the one that has it.
+    if [[ ! -f "$scan_root/.agentmemory-ingest" ]]; then
+      skipped_no_manifest=$((skipped_no_manifest+1))
+      continue
+    fi
+    [[ "$seen_names" == *$'\n'"$name"$'\n'* ]] && continue
+    seen_names+="$name"$'\n'
+    process_repo "$scan_root" "$name"
   done
 fi
 
